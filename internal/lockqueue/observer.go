@@ -8,7 +8,7 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
-func observe(ctx context.Context, observer *pgx.Conn, sessions []*pgx.Conn) (Sample, error) {
+func observe(ctx context.Context, observer *pgx.Conn, sessions []*pgx.Conn, scenario string) (Sample, error) {
 	roles := []string{"report", "migration", "lookup"}
 	pids := make([]int32, len(sessions))
 	names := make(map[int32]string, len(sessions))
@@ -27,7 +27,7 @@ func observe(ctx context.Context, observer *pgx.Conn, sessions []*pgx.Conn) (Sam
 		return Sample{}, fmt.Errorf("sample blockers: %w", err)
 	}
 	defer rows.Close()
-	sample := Sample{At: time.Now().UTC()}
+	sample := Sample{At: time.Now().UTC(), Scenario: scenario}
 	for rows.Next() {
 		var waiter, blocker int32
 		if err := rows.Scan(&waiter, &blocker); err != nil {

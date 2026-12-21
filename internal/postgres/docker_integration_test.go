@@ -36,7 +36,7 @@ func TestDockerDemo(t *testing.T) {
 		}
 	}
 	result, err := lockqueue.Run(ctx, db.ConnectionString())
-	if err != nil || !result.ControlCompleted || !result.AdverseCompleted {
+	if err != nil || !result.ControlCompleted || !result.AdverseCompleted || result.Recovery.RetryCompletedAt.IsZero() {
 		t.Fatalf("Docker demo did not reproduce expected outcomes: %v", err)
 	}
 	if err := db.Close(ctx); err != nil {

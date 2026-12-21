@@ -8,8 +8,11 @@ import (
 	"io"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5/pgconn"
+
+	"migcheck/internal/lockqueue"
 )
 
 func TestCommandDispatch(t *testing.T) {
@@ -65,5 +68,40 @@ func TestDiagnosticRedactsDetails(t *testing.T) {
 		if got := diagnostic(tc.err); got != tc.want {
 			t.Errorf("got %q, want %q", got, tc.want)
 		}
+	}
+}
+
+func TestEvidencePreservesFailureWhenRetryIsIncomplete(t *testing.T) {
+	var out bytes.Buffer
+	result := lockqueue.Result{
+		ControlCompleted: true,
+		AdverseCompleted: true,
+		Samples: []lockqueue.Sample{{
+			At:       time.Now().UTC(),
+			Scenario: "timeout",
+			Edges:    []lockqueue.Edge{{Waiter: "lookup", Blocker: "migration"}, {Waiter: "migration", Blocker: "report"}},
+		}},
+		Recovery: lockqueue.RecoveryResult{
+			TimeoutSQLState: "55P03",
+			TimeoutAt:       time.Now().UTC(),
+			RolledBack:      true,
+		},
+	}
+	writeEvidence(&out, result)
+	for _, expected := range []string{"Adverse verdict: FAIL", "Control: PASS", "Timeout attempt: FAIL", "SQLSTATE 55P03", "rolled back", "case=timeout sample=1 lookup -> migration", "case=timeout sample=1 migration -> report"} {
+		if !strings.Contains(out.String(), expected) {
+			t.Errorf("missing established finding %q", expected)
+		}
+	}
+	if strings.Contains(out.String(), "Retry: PASS") || strings.Contains(out.String(), "Lookup recovery: PASS") {
+		t.Fatal("incomplete recovery must not be reported as passing")
+	}
+	out.Reset()
+	result.Recovery.LookupReleasedAt = time.Now().UTC()
+	result.Recovery.ReportReleasedAt = time.Now().UTC()
+	result.Recovery.RetryCompletedAt = time.Now().UTC()
+	writeEvidence(&out, result)
+	if !strings.Contains(out.String(), "Lookup recovery: PASS") || !strings.Contains(out.String(), "Retry: PASS") || !strings.Contains(out.String(), "Timeout attempt: FAIL") {
+		t.Fatal("successful retry must remain distinct from the failed timeout attempt")
 	}
 }

@@ -13,7 +13,7 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
-func TestRunReproducesChainAndControl(t *testing.T) {
+func TestRunReproducesChainControlAndRecovery(t *testing.T) {
 	connectionString := disposablePostgres(t)
 	result, err := Run(context.Background(), connectionString)
 	if err != nil {
@@ -27,7 +27,7 @@ func TestRunReproducesChainAndControl(t *testing.T) {
 	}
 	var first, last time.Time
 	for _, sample := range result.Samples {
-		if !hasEdge(sample, "lookup", "migration") || !hasEdge(sample, "migration", "report") {
+		if sample.Scenario != "adverse" || !hasEdge(sample, "lookup", "migration") || !hasEdge(sample, "migration", "report") {
 			continue
 		}
 		if first.IsZero() {
@@ -38,6 +38,32 @@ func TestRunReproducesChainAndControl(t *testing.T) {
 	}
 	if first.IsZero() || last.Sub(first) < holdInterval {
 		t.Fatalf("same-sample chain observed for %s; want at least %s", last.Sub(first), holdInterval)
+	}
+	var timeoutChain bool
+	for _, sample := range result.Samples {
+		if sample.Scenario == "timeout" && hasEdge(sample, "lookup", "migration") && hasEdge(sample, "migration", "report") {
+			timeoutChain = true
+		}
+	}
+	recovery := result.Recovery
+	if !timeoutChain || recovery.TimeoutSQLState != "55P03" || !recovery.RolledBack {
+		t.Fatalf("missing timeout and rollback evidence: %+v", recovery)
+	}
+	if !recovery.LookupReleasedAt.After(recovery.TimeoutAt) ||
+		!recovery.ReportReleasedAt.After(recovery.LookupReleasedAt) ||
+		!recovery.RetryCompletedAt.After(recovery.ReportReleasedAt) {
+		t.Fatalf("lookup must recover before report release and committed retry: %+v", recovery)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	conn, err := pgx.Connect(ctx, connectionString)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close(ctx)
+	var count int
+	if err := conn.QueryRow(ctx, "SELECT count(*) FROM accounts WHERE last_reward_at IS NULL").Scan(&count); err != nil || count != 2 {
+		t.Fatalf("retry must commit the column without changing account rows: count=%d error=%v", count, err)
 	}
 	assertNoDemoSessions(t, connectionString)
 }

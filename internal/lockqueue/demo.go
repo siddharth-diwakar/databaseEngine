@@ -14,6 +14,7 @@ import (
 const (
 	pollInterval = 50 * time.Millisecond
 	holdInterval = 800 * time.Millisecond
+	migrationSQL = "ALTER TABLE accounts ADD COLUMN last_reward_at timestamptz"
 )
 
 // Edge records a waiter and its blocker in a single observer snapshot.
@@ -24,8 +25,9 @@ type Edge struct {
 
 // Sample contains the edges observed together, timestamped in UTC.
 type Sample struct {
-	At    time.Time
-	Edges []Edge
+	At       time.Time
+	Scenario string
+	Edges    []Edge
 }
 
 // Result retains evidence and progress, including when Run returns an error.
@@ -34,10 +36,11 @@ type Result struct {
 	Samples          []Sample
 	ControlCompleted bool
 	AdverseCompleted bool
+	Recovery         RecoveryResult
 }
 
-// Run verifies that a lookup completes beside an open report, then reproduces
-// lookup -> migration -> report and holds the observed chain for at least 800ms.
+// Run verifies the control, the adverse lock chain held for at least 800ms,
+// and recovery through a rolled-back timeout followed by a completed retry.
 // It uses exactly four dedicated connections and never relies on a sleep to
 // establish a lock precondition. A bounded context also protects cleanup.
 func Run(parent context.Context, connectionString string) (result Result, err error) {
@@ -76,33 +79,18 @@ func Run(parent context.Context, connectionString string) (result Result, err er
 
 	// Run the control first so both cases start with the original schema.
 	for _, adverse := range []bool{false, true} {
-		tx, beginErr := report.Begin(ctx)
+		tx, beginErr := beginReport(ctx, report, observer)
 		if beginErr != nil {
 			return result, fmt.Errorf("begin report: %w", beginErr)
 		}
-		var balance int
-		if err = tx.QueryRow(ctx, "SELECT balance FROM accounts WHERE id = 1").Scan(&balance); err != nil {
-			return result, fmt.Errorf("read report account: %w", err)
-		}
-		var granted bool
-		err = observer.QueryRow(ctx, `SELECT EXISTS (SELECT FROM pg_locks
-			WHERE pid = $1 AND relation = 'accounts'::regclass
-			AND mode = 'AccessShareLock' AND granted)`, report.PgConn().PID()).Scan(&granted)
-		if err != nil {
-			return result, fmt.Errorf("observe report read lock: %w", err)
-		}
-		if !granted {
-			return result, fmt.Errorf("report read lock not established")
-		}
-
 		var migrationDone <-chan error
 		if adverse {
 			migrationDone = launch(&workers, func() error {
-				_, execErr := migration.Exec(ctx, "ALTER TABLE accounts ADD COLUMN last_reward_at timestamptz")
+				_, execErr := migration.Exec(ctx, migrationSQL)
 				return execErr
 			})
 			for {
-				sample, sampleErr := observe(ctx, observer, conns[:3])
+				sample, sampleErr := observe(ctx, observer, conns[:3], "adverse")
 				if sampleErr != nil {
 					return result, sampleErr
 				}
@@ -124,20 +112,21 @@ func Run(parent context.Context, connectionString string) (result Result, err er
 			var chainSince time.Time
 			var previous time.Time
 			for {
-				sample, sampleErr := observe(ctx, observer, conns[:3])
+				sample, sampleErr := observe(ctx, observer, conns[:3], "adverse")
 				if sampleErr != nil {
 					return result, sampleErr
 				}
 				result.Samples = append(result.Samples, sample)
-				if !previous.IsZero() && sample.At.Sub(previous) > 250*time.Millisecond {
+				now := time.Now()
+				if !previous.IsZero() && now.Sub(previous) > 250*time.Millisecond {
 					return result, fmt.Errorf("observer gap exceeded 250ms during migration")
 				}
-				previous = sample.At
+				previous = now
 				if hasEdge(sample, "lookup", "migration") && hasEdge(sample, "migration", "report") {
 					if chainSince.IsZero() {
-						chainSince = time.Now()
+						chainSince = now
 					}
-					if time.Since(chainSince) >= holdInterval {
+					if now.Sub(chainSince) >= holdInterval {
 						break
 					}
 				} else if !chainSince.IsZero() {
@@ -151,7 +140,7 @@ func Run(parent context.Context, connectionString string) (result Result, err er
 			if err = await(ctx, lookupDone); err != nil {
 				return result, fmt.Errorf("control lookup: %w", err)
 			}
-			sample, sampleErr := observe(ctx, observer, conns[:3])
+			sample, sampleErr := observe(ctx, observer, conns[:3], "control")
 			if sampleErr != nil {
 				return result, sampleErr
 			}
@@ -174,7 +163,42 @@ func Run(parent context.Context, connectionString string) (result Result, err er
 			result.AdverseCompleted = true
 		}
 	}
-	return result, nil
+	// Restore the original fixture before repeating the same migration with a
+	// short lock budget. All operations from the adverse case have finished.
+	if _, err = migration.Exec(ctx, "ALTER TABLE accounts DROP COLUMN last_reward_at"); err != nil {
+		return result, fmt.Errorf("restore fixture before timeout case: %w", err)
+	}
+	err = timeoutRecovery(ctx, conns, &workers, &result)
+	return result, err
+}
+
+func beginReport(ctx context.Context, report, observer *pgx.Conn) (pgx.Tx, error) {
+	tx, err := report.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	var balance int
+	if err := tx.QueryRow(ctx, "SELECT balance FROM accounts WHERE id = 1").Scan(&balance); err != nil {
+		return nil, fmt.Errorf("read report account: %w", err)
+	}
+	if err := verifyReportLock(ctx, report, observer); err != nil {
+		return nil, err
+	}
+	return tx, nil
+}
+
+func verifyReportLock(ctx context.Context, report, observer *pgx.Conn) error {
+	var granted bool
+	err := observer.QueryRow(ctx, `SELECT EXISTS (SELECT FROM pg_locks
+		WHERE pid = $1 AND relation = 'accounts'::regclass
+		AND mode = 'AccessShareLock' AND granted)`, report.PgConn().PID()).Scan(&granted)
+	if err != nil {
+		return fmt.Errorf("observe report read lock: %w", err)
+	}
+	if !granted || report.PgConn().TxStatus() != 'T' {
+		return fmt.Errorf("report read lock not established")
+	}
+	return nil
 }
 
 func launch(workers *sync.WaitGroup, fn func() error) <-chan error {
