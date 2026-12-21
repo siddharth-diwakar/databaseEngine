@@ -3,8 +3,19 @@
 Database migration rehearsals for PostgreSQL. The [PRD](Database_Migration_Safety_Engine_PRD.md)
 describes the planned CLI and release requirements.
 
-The first implementation is the internal lock-queue reproduction (T02) and its
-matched control. It opens four dedicated connections to a fresh database and:
+## Run the demo
+
+Requires Go 1.25 or newer and a running local Docker engine using a Unix socket
+or Windows named pipe. Remote Docker contexts and TCP endpoints are rejected:
+
+```sh
+go build -o migcheck ./cmd/migcheck
+./migcheck demo lock-queue
+```
+
+The command works outside a Git repository. It pulls the pinned PostgreSQL 17.12
+image if needed, creates a disposable database, and runs the lock-queue
+reproduction (T02) and its matched control. It opens four dedicated connections and:
 
 1. Verifies that an account lookup finishes while a reporting transaction stays open.
 2. Observes the report's granted table read lock, then starts an `ALTER TABLE`.
@@ -13,8 +24,28 @@ matched control. It opens four dedicated connections to a fresh database and:
    holding the observed chain for at least 800 ms before committing the report.
 5. Verifies that the migration and lookup finish, then closes all four connections.
 
-The expected adverse case is a migration safety failure. Successfully reproducing
-it and the control makes the integration test pass.
+Output includes timestamped waiter-to-blocker edges grouped by sample, the image
+digest, the adverse `FAIL` verdict, and the passing control. Exit 0 means both
+expected outcomes were reproduced; the dangerous migration still has a `FAIL`
+verdict. Exit 1 indicates an unexpected demo outcome. Exit 2 indicates unavailable
+infrastructure, incomplete observations, cancellation, or failed cleanup.
+
+Each run uses a labeled internal Docker network, a random localhost port, a
+generated password, and a non-root database container with a read-only root
+filesystem, bounded tmpfs storage, and CPU, memory, and process limits. The
+container receives no host mounts or repository files. Internal networking and
+localhost publishing use Docker's documented [network isolation](https://docs.docker.com/reference/cli/docker/network/create/#network-internal-mode---internal)
+and [port binding](https://docs.docker.com/engine/network/port-publishing/) behavior.
+This bundled demo runs only fixed SQL; separate application, migration, and
+monitoring database roles are part of the later migration runner.
+
+Startup is limited to three minutes and the reproduction to ten seconds. On
+completion, failure, or Ctrl+C, cleanup has fifteen seconds to remove resources
+matching this run's `io.migcheck.run` label, including stopped containers. It keeps
+the cached image. A forced process kill or unavailable Docker engine can leave
+resources behind; cleanup
+errors identify the run label. Connection strings, passwords, and raw database
+error details are excluded from displayed diagnostics.
 
 ## Development
 
@@ -38,5 +69,15 @@ completion. No existing database is used. Without the environment variable,
 database integration tests are explicitly skipped. Verbose output includes the
 timestamped blocker chain. Tests also check deadline cancellation and session cleanup.
 
-The Docker-backed CLI, short-lock-timeout recovery, workload runner, and verdict
-reports are subsequent implementation steps.
+To verify the full Docker lifecycle, isolation settings, reproduction, and cleanup:
+
+```sh
+MIGCHECK_TEST_DOCKER=1 go test -race -v ./internal/postgres
+```
+
+Docker integration tests are skipped unless explicitly enabled. Ordinary tests
+cover command dispatch, error redaction, partial startup, cancellation cleanup,
+and rejecting unexpected port bindings without starting Docker.
+
+Short-lock-timeout recovery, the workload runner, and verdict reports are
+subsequent implementation steps.
