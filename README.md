@@ -57,14 +57,38 @@ resources behind; cleanup
 errors identify the run label. Connection strings, passwords, and raw database
 error details are excluded from displayed diagnostics.
 
+## Migration planning
+
+The internal [`gitplan`](internal/gitplan) package now prepares ordered migration
+inputs from two Git revisions. It resolves immutable commit IDs, records blob IDs,
+and inspects committed trees directly. Configuration loading, SQL validation,
+and `migcheck check` integration follow in later commits.
+
+The migration directory must exist in both revisions; a tracked `.keep` file can
+represent an empty migration directory. SQL files may be nested and use a
+case-insensitive `.sql` extension. Each filename must begin with an unsigned
+64-bit numeric version, unique across the directory tree. Leading zeros do not
+create distinct versions. New versions must exceed the highest base version.
+
+Planning rejects edits, deletions, renames, and file-mode changes to historical
+migrations, as well as duplicate versions, symlinks, submodules, and escaping or
+ambiguous paths. An empty pending list after successful inspection is a SKIP
+plan. It is not a completed migration-safety check. Inherited Git repository
+overrides and replacement objects are ignored, automatic fetching is disabled,
+and Git output and planning time are bounded.
+
 ## Development
 
-Requires Go 1.25 or newer. Run ordinary checks with:
+Requires Go 1.25 or newer and Git. Run ordinary checks with:
 
 ```sh
 go test ./...
 go vet ./...
 ```
+
+Planner tests create disposable Git repositories and their own fixture commits,
+with hooks and signing disabled. They cover committed snapshots, historical
+changes, invalid baselines, literal filenames, input isolation, and cancellation.
 
 To run the reproduction, install PostgreSQL 17 and point the integration tests at
 the directory containing `initdb`, `pg_ctl`, and `postgres`:
