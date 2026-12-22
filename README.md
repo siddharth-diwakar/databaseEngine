@@ -61,8 +61,9 @@ error details are excluded from displayed diagnostics.
 
 The internal [`gitplan`](internal/gitplan) package now prepares ordered migration
 inputs from two Git revisions. It resolves immutable commit IDs, records blob IDs,
-and inspects committed trees directly. The configuration loader now uses these
-snapshots to pin base settings and inputs. SQL validation and `migcheck check`
+and inspects committed trees directly. The configuration loader uses these
+snapshots to pin base settings and inputs. Migration parsing now preserves the
+planned blobs and their statement identities. Execution and `migcheck check`
 integration follow in later commits.
 
 The migration directory must exist in both revisions; a tracked `.keep` file can
@@ -102,9 +103,34 @@ reading. Empty SQL probe sets remain visible for later INCONCLUSIVE coverage
 evaluation. Candidate-probe loading and candidate-configuration change reporting
 follow with the rehearsal coordinator.
 
+## Migration SQL
+
+The internal [`sqlparse`](internal/sqlparse) package uses
+[pg_query_go](https://github.com/pganalyze/pg_query_go) with PostgreSQL 17 grammar.
+It verifies a planned file's blob identity and mode, reads at most 1 MiB, and
+preserves original SQL byte spans with filenames and one-based statement ordinals.
+Strings, nested comments, dollar-quoted bodies, and SQL `BEGIN ATOMIC` bodies keep
+their PostgreSQL statement boundaries. Files may contain up to 1,024 statements.
+
+Parsed files default to transactional execution. A first-line
+`-- migcheck: no-transaction` directive selects one standalone statement, such as
+`CREATE INDEX CONCURRENTLY`. Unknown, misplaced, or repeated directives are
+rejected. Transaction-incompatible SQL in an ordinary file retains its wrapper
+for the server to report as a migration failure during execution.
+
+Parsing rejects explicit transaction control (including in structured SQL bodies),
+transaction settings, client meta-commands and includes, and COPY commands. Quoted
+function bodies remain opaque. NUL bytes and invalid UTF-8 are rejected before
+calling the C parser. Diagnostics omit raw SQL and parser messages; syntax errors
+include a character position and leave the statement ordinal unknown. Execution
+code accesses SQL explicitly; default JSON and diagnostic formatting retain only
+statement metadata.
+
 ## Development
 
-Requires Go 1.25 or newer and Git. Run ordinary checks with:
+Requires Go 1.25 or newer, Git, and a C compiler with CGO enabled for PostgreSQL
+parser development. The parser's initial compilation can take a few minutes.
+Run ordinary checks with:
 
 ```sh
 go test ./...
