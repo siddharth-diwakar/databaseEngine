@@ -16,14 +16,18 @@ const maxGitOutput = 32 << 20
 type repository struct{ dir string }
 
 func (r repository) command(ctx context.Context, args ...string) ([]byte, error) {
+	return r.commandLimit(ctx, maxGitOutput, args...)
+}
+
+func (r repository) commandLimit(ctx context.Context, limit int, args ...string) ([]byte, error) {
 	cmd := exec.CommandContext(ctx, "git", append([]string{"-C", r.dir, "-c", "protocol.allow=never"}, args...)...)
 	cmd.Env = gitEnvironment()
-	output := &boundedOutput{}
+	output := &boundedOutput{limit: limit}
 	cmd.Stdout = output
 	cmd.Stderr = io.Discard // Avoid echoing repository-controlled diagnostics.
 	err := cmd.Run()
 	if output.exceeded {
-		return nil, errors.New("Git output exceeded the 32 MiB planning limit")
+		return nil, fmt.Errorf("Git output exceeded the %d-byte input limit", limit)
 	}
 	if ctx.Err() != nil {
 		return nil, ctx.Err()
@@ -47,10 +51,15 @@ func gitEnvironment() []string {
 type boundedOutput struct {
 	data     bytes.Buffer
 	exceeded bool
+	limit    int
 }
 
 func (b *boundedOutput) Write(p []byte) (int, error) {
-	if len(p) > maxGitOutput-b.data.Len() {
+	limit := b.limit
+	if limit == 0 {
+		limit = maxGitOutput
+	}
+	if len(p) > limit-b.data.Len() {
 		b.exceeded = true
 		return 0, errors.New("Git output limit exceeded")
 	}

@@ -3,7 +3,6 @@
 package gitplan
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -90,70 +89,34 @@ type treeEntry struct {
 }
 
 func (r repository) migrations(ctx context.Context, commit, directory string) ([]Migration, error) {
-	// NUL-delimited names avoid Git quoting and preserve whitespace and newlines.
-	// Include tree entries to validate every directory ancestor without following
-	// symlinks, applying pathspec patterns, or consulting the checked-out files.
-	data, err := r.command(ctx, "ls-tree", "-r", "-t", "-z", "--full-tree", commit)
+	snapshot, err := r.snapshot(ctx, commit)
 	if err != nil {
-		return nil, fmt.Errorf("read committed tree: %w", err)
+		return nil, err
 	}
-	entries := make(map[string]treeEntry)
-	var selected []treeEntry
-	for _, record := range bytes.Split(data, []byte{0}) {
-		if len(record) == 0 {
-			continue
-		}
-		header, name, ok := bytes.Cut(record, []byte{'\t'})
-		fields := strings.Fields(string(header))
-		if !ok || len(fields) != 3 || !validOID(fields[2]) {
-			return nil, errors.New("invalid Git tree record")
-		}
-		entry := treeEntry{mode: fields[0], kind: fields[1], oid: fields[2], name: string(name)}
-		entries[entry.name] = entry
-		if strings.HasPrefix(entry.name, directory+"/") {
-			selected = append(selected, entry)
-		}
-	}
-	parts := strings.Split(directory, "/")
-	for i := range parts {
-		name := strings.Join(parts[:i+1], "/")
-		entry, ok := entries[name]
-		if !ok {
-			return nil, fmt.Errorf("migration directory component %q is missing", name)
-		}
-		if err := supportedEntry(entry); err != nil {
-			return nil, err
-		}
-		if entry.kind != "tree" {
-			return nil, fmt.Errorf("migration directory component %q is not a directory", name)
-		}
+	selected, err := snapshot.Files(directory)
+	if err != nil {
+		return nil, err
 	}
 	var files []Migration
 	versions := make(map[uint64]string)
 	for _, entry := range selected {
-		if !canonicalPath(entry.name) {
-			return nil, fmt.Errorf("migration input %q is not a canonical repository-relative path", entry.name)
-		}
-		if err := supportedEntry(entry); err != nil {
-			return nil, err
-		}
-		if entry.kind == "tree" || !strings.EqualFold(path.Ext(entry.name), ".sql") {
+		if !strings.EqualFold(path.Ext(entry.Path), ".sql") {
 			continue
 		}
-		name := path.Base(entry.name)
+		name := path.Base(entry.Path)
 		prefix := 0
 		for prefix < len(name) && name[prefix] >= '0' && name[prefix] <= '9' {
 			prefix++
 		}
 		version, err := strconv.ParseUint(name[:prefix], 10, 64)
 		if err != nil {
-			return nil, fmt.Errorf("migration %q must start with an unsigned 64-bit numeric version", entry.name)
+			return nil, fmt.Errorf("migration %q must start with an unsigned 64-bit numeric version", entry.Path)
 		}
 		if previous, exists := versions[version]; exists {
-			return nil, fmt.Errorf("duplicate migration version %d in %q and %q", version, previous, entry.name)
+			return nil, fmt.Errorf("duplicate migration version %d in %q and %q", version, previous, entry.Path)
 		}
-		versions[version] = entry.name
-		files = append(files, Migration{Path: entry.name, Version: version, BlobOID: entry.oid, Mode: entry.mode})
+		versions[version] = entry.Path
+		files = append(files, Migration{Path: entry.Path, Version: version, BlobOID: entry.BlobOID, Mode: entry.Mode})
 	}
 	sort.Slice(files, func(i, j int) bool { return files[i].Version < files[j].Version })
 	return files, nil
@@ -169,9 +132,9 @@ func supportedEntry(entry treeEntry) error {
 	case "040000", "100644", "100755":
 		return nil
 	case "120000":
-		return fmt.Errorf("symbolic link %q is not an eligible migration input", entry.name)
+		return fmt.Errorf("symbolic link %q is not a supported repository input", entry.name)
 	case "160000":
-		return fmt.Errorf("submodule %q is not an eligible migration input", entry.name)
+		return fmt.Errorf("submodule %q is not a supported repository input", entry.name)
 	default:
 		return fmt.Errorf("unsupported file mode for %q", entry.name)
 	}

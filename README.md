@@ -61,8 +61,9 @@ error details are excluded from displayed diagnostics.
 
 The internal [`gitplan`](internal/gitplan) package now prepares ordered migration
 inputs from two Git revisions. It resolves immutable commit IDs, records blob IDs,
-and inspects committed trees directly. Configuration loading, SQL validation,
-and `migcheck check` integration follow in later commits.
+and inspects committed trees directly. The configuration loader now uses these
+snapshots to pin base settings and inputs. SQL validation and `migcheck check`
+integration follow in later commits.
 
 The migration directory must exist in both revisions; a tracked `.keep` file can
 represent an empty migration directory. SQL files may be nested and use a
@@ -76,6 +77,30 @@ ambiguous paths. An empty pending list after successful inspection is a SKIP
 plan. It is not a completed migration-safety check. Inherited Git repository
 overrides and replacement objects are ignored, automatic fetching is disabled,
 and Git output and planning time are bounded.
+
+## Configuration inputs
+
+The internal [`config`](internal/config) loader reads `.migcheck.yml` from the
+specified base revision and retains its immutable snapshot. Candidate policy edits,
+deleted current-client queries, and dirty worktree files leave the reviewed base
+settings and inputs intact. The [complete example](internal/config/testdata/valid.yml)
+matches the PRD's version-1 configuration.
+
+All fields are required. The loader accepts one YAML document of at most 64 KiB
+and rejects unknown or duplicate fields, nulls, incorrect scalar types, and YAML
+anchors, aliases, or merge keys. It requires PostgreSQL 17, positive durations and
+counts, an offset within the measurement window, a lock timeout below the statement
+timeout, distinct nonempty query IDs, and positive weights totaling 100. Seed zero
+and a migration offset of zero are valid. Duration and request-count overflow and
+nonfinite performance ratios are rejected. Diagnostics omit raw scalar values.
+
+The loader verifies the base migration and probe directories, seed file, and
+workload query files against committed Git metadata, rejecting symlinks, submodules,
+missing inputs, and noncanonical paths. It records file identities for later SQL
+loading. Blob reads bypass Git content filters and enforce size limits while
+reading. Empty SQL probe sets remain visible for later INCONCLUSIVE coverage
+evaluation. Candidate-probe loading and candidate-configuration change reporting
+follow with the rehearsal coordinator.
 
 ## Development
 

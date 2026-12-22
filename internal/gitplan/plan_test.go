@@ -209,6 +209,26 @@ func TestGitOutputIsBoundedEvenThroughIOCopy(t *testing.T) {
 	}
 }
 
+func TestSnapshotStaysPinnedAndReadsRawBlobs(t *testing.T) {
+	f := newFixture(t, map[string]string{"inputs/seed.sql": "SELECT 1;", ".gitattributes": "*.sql filter=blocked\n"})
+	base := f.commit("base")
+	source, err := Open(context.Background(), f.dir, "HEAD")
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.write("inputs/seed.sql", "SELECT 2;")
+	f.commit("advance branch")
+	f.git("config", "filter.blocked.smudge", "false")
+	f.git("config", "filter.blocked.required", "true")
+	data, err := source.Read(context.Background(), "inputs/seed.sql")
+	if err != nil || string(data) != "SELECT 1;" || source.CommitID() != base {
+		t.Fatalf("snapshot must retain the original unfiltered blob: %v", err)
+	}
+	if _, err := source.ReadLimit(context.Background(), "inputs/seed.sql", 2); err == nil {
+		t.Fatal("blob size limit must be enforced while reading")
+	}
+}
+
 type fixture struct {
 	t   *testing.T
 	dir string

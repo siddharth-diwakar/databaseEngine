@@ -1,0 +1,32 @@
+version: 1
+database:
+  major: 17
+  migrations: db/migrations
+  seed: .migcheck/seed.sql
+workload:
+  seed: 42
+  rate_per_second: 120
+  workers: 8
+  queue_capacity: 100
+  max_account_id: 100000
+  warmup_seconds: 5
+  window_seconds: 30
+  migration_offset_seconds: 5
+  repeats: 3
+  queries:
+    - id: get_balance
+      file: .migcheck/queries/get_balance.sql
+      weight: 80
+    - id: redeem_points
+      file: .migcheck/queries/redeem_points.sql
+      weight: 20
+compatibility:
+  probes: .migcheck/probes
+policy:
+  max_app_lock_wait_ms: 500
+  migration_lock_timeout_ms: 2000
+  migration_statement_timeout_ms: 15000
+  request_timeout_ms: 3000
+  p99_warning_ratio: 1.5
+  p99_warning_delta_ms: 20
+  min_samples_per_query: 500
